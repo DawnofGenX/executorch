@@ -5,12 +5,6 @@
 
 #include <executorch/runtime/core/memory_allocator.h>
 
-#ifdef USE_C10_SMALL_VECTOR
-#include <c10/util/SmallVector.h>
-#else
-#include <vector>
-#endif
-
 #ifdef USE_C10_FLAT_HASH_MAP
 #include <c10/util/flat_hash_map.h>
 #else
@@ -24,14 +18,6 @@
  */
 
 namespace executorch::extension {
-
-#ifdef USE_C10_SMALL_VECTOR
-template <typename T, unsigned N>
-using SmallVector = c10::SmallVector<T, N>;
-#else
-template <typename T, unsigned N>
-using SmallVector = std::vector<T>;
-#endif
 
 #ifdef USE_C10_FLAT_HASH_MAP
 template <typename KeyType, typename ValueType>
@@ -55,11 +41,18 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
   void free_everything();
 
  protected:
-  // Invariants.
-  // New invariants must be written.
-  FlatHashMap<size_t, SmallVector<void*, 16>> available_map_;
-  FlatHashMap<void*, size_t> allocation_map_;
-  // Since allocation_map_ and other member variables are mutated/read via
+  // All blocks of one size, linked through a pointer at the start of each
+  // block. reset() returns every handed out block at once, so the blocks from
+  // head up to next are handed out. An entry from an older round has no block
+  // handed out, so a reset() that keeps the cache only advances round_.
+  struct Blocks {
+    void* head = nullptr;
+    void* next = nullptr;
+    uint64_t round = 0;
+  };
+  FlatHashMap<size_t, Blocks> available_map_;
+  uint64_t round_ = 1;
+  // Since available_map_ and other member variables are mutated/read via
   // all public APIs, we need a mutex to protect concurrent access to these
   // instance members.
   std::mutex mutex_;

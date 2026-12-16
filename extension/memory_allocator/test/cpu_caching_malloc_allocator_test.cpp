@@ -1,6 +1,9 @@
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <new>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -24,7 +27,72 @@ class CPUCachingAllocatorTest : public ::testing::Test {
   }
 };
 
-bool is_aligned(const void* ptr, size_t alignment) {
+// GCC defines __SANITIZE_*__ but has __has_feature only from version 14.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    defined(__SANITIZE_HWADDRESS__)
+#define CACHING_TEST_SANITIZED
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(leak_sanitizer) ||    \
+    __has_feature(hwaddress_sanitizer)
+#define CACHING_TEST_SANITIZED
+#endif
+#endif
+
+// The operator new below makes a chosen call throw. It is left out where that
+// cannot work, as in module_test.cpp: toolchains that make std::allocator
+// noexcept, sanitizer runtimes that define these operators, and MSVC.
+// Sanitizers also stop the process on a failed huge malloc.
+#if ET_HAS_EXCEPTIONS && !defined(_GLIBCXX_RESTRICT_EXCEPTIONS) && \
+    !defined(CACHING_TEST_SANITIZED) && !defined(_MSC_VER)
+#define CACHING_TEST_FAILS_ALLOCATIONS
+#endif
+
+#ifdef CACHING_TEST_FAILS_ALLOCATIONS
+namespace {
+// When not negative, how many allocations succeed before one throws.
+thread_local int allocations_before_failure = -1;
+
+// Fails the calling test if the operator new below does not take effect.
+void expect_allocation_failures_work() {
+  allocations_before_failure = 0;
+  EXPECT_THROW(::operator delete(::operator new(1)), std::bad_alloc);
+  allocations_before_failure = -1;
+}
+} // namespace
+
+void* operator new(std::size_t size) {
+  if (allocations_before_failure >= 0 && allocations_before_failure-- == 0) {
+    throw std::bad_alloc();
+  }
+  if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
+    return pointer;
+  }
+  throw std::bad_alloc();
+}
+
+void operator delete(void* pointer) noexcept {
+  std::free(pointer);
+}
+
+void operator delete(void* pointer, std::size_t) noexcept {
+  std::free(pointer);
+}
+
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  try {
+    return ::operator new(size);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
+void operator delete(void* pointer, const std::nothrow_t&) noexcept {
+  std::free(pointer);
+}
+#endif
+
+static bool is_aligned(const void* ptr, size_t alignment) {
   uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
   return (addr & (alignment - 1)) == 0;
 }
@@ -360,3 +428,99 @@ TEST_F(CPUCachingAllocatorTest, ResetCachesWhenUnderMaxSize) {
   EXPECT_TRUE((p4 == p1) || (p4 == p2));
   EXPECT_NE(p3, p4);
 }
+
+namespace {
+class HeldBytesAllocator : public CPUCachingAllocator {
+ public:
+  using CPUCachingAllocator::CPUCachingAllocator;
+
+  // Padded bytes of the blocks held, cached or handed out, without the link.
+  size_t held_bytes() {
+    return current_size_;
+  }
+};
+} // namespace
+
+TEST_F(CPUCachingAllocatorTest, ResetCachesUpToMaxSizeAndFreesPastIt) {
+  constexpr size_t kBlockSize = 256 + kDefaultAlignment - 1;
+  HeldBytesAllocator allocator(2 * kBlockSize);
+
+  auto p1 = allocator.allocate(256);
+  auto p2 = allocator.allocate(256);
+  allocator.reset();
+  EXPECT_EQ(allocator.held_bytes(), 2 * kBlockSize);
+  std::set<void*> reused = {allocator.allocate(256), allocator.allocate(256)};
+  EXPECT_EQ(reused, (std::set<void*>{p1, p2}));
+
+  EXPECT_NE(allocator.allocate(256), nullptr);
+  allocator.reset();
+  EXPECT_EQ(allocator.held_bytes(), 0u);
+
+  auto p4 = allocator.allocate(256);
+  allocator.reset();
+  EXPECT_EQ(allocator.allocate(256), p4);
+}
+
+TEST_F(CPUCachingAllocatorTest, SizeTooLargeForTheBlockLinkFails) {
+  CPUCachingAllocator allocator(1024 * 1024); // 1MB max size
+
+  EXPECT_EQ(allocator.allocate(SIZE_MAX - kDefaultAlignment), nullptr);
+}
+
+#ifdef CACHING_TEST_FAILS_ALLOCATIONS
+TEST_F(CPUCachingAllocatorTest, CacheHitsAndResetDoNotAllocate) {
+  expect_allocation_failures_work();
+  CPUCachingAllocator allocator(1024 * 1024); // 1MB max size
+  std::vector<void*> blocks(40);
+  for (auto& block : blocks) {
+    block = allocator.allocate(256);
+  }
+  const std::set<void*> first(blocks.begin(), blocks.end());
+  allocator.reset();
+
+  allocations_before_failure = 0;
+  for (auto& block : blocks) {
+    block = allocator.allocate(256);
+  }
+  allocator.reset();
+  const bool allocated = allocations_before_failure < 0;
+  allocations_before_failure = -1;
+
+  EXPECT_FALSE(allocated);
+  EXPECT_EQ(std::set<void*>(blocks.begin(), blocks.end()), first);
+}
+
+TEST_F(CPUCachingAllocatorTest, FailedResetDoesNotHandOutABlockTwice) {
+  expect_allocation_failures_work();
+  for (int failing = 0; failing < 6; ++failing) {
+    CPUCachingAllocator allocator(1024 * 1024); // 1MB max size
+    allocator.allocate(256);
+    allocator.allocate(512);
+    allocations_before_failure = failing;
+    try {
+      allocator.reset();
+    } catch (const std::bad_alloc&) {
+    }
+    allocations_before_failure = -1;
+    allocator.reset();
+
+    std::set<void*> blocks;
+    for (size_t size : {256, 256, 512, 512}) {
+      blocks.insert(allocator.allocate(size));
+    }
+    EXPECT_EQ(blocks.size(), 4u) << "failing allocation " << failing;
+  }
+}
+
+TEST_F(CPUCachingAllocatorTest, FailedMallocReturnsNullBeforeBookkeeping) {
+  CPUCachingAllocator allocator(1024 * 1024); // 1MB max size
+
+  allocations_before_failure = 0;
+  // Too large for malloc to serve.
+  EXPECT_EQ(allocator.allocate(SIZE_MAX / 2), nullptr);
+  const bool allocated = allocations_before_failure < 0;
+  allocations_before_failure = -1;
+
+  EXPECT_FALSE(allocated);
+}
+#endif
